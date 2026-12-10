@@ -1,37 +1,36 @@
-
 #ifndef DATATYPES_HPP
 #define DATATYPES_HPP
-// we will define the Device, and PortInfo Structs here
+
+#include <cstdint>
 #include <string>
 #include <vector>
-#include <cstdint> // for uint16_t (thanks Chip8 project)
 
-
-
-
-struct PortInfo{
-    uint16_t port; //port number is in the range of 0-65535, so we can use uint16t to store it
+struct PortInfo {
+    std::uint16_t port{};
     std::string service;
     std::string banner;
     std::vector<std::string> cpe;
+    std::string service_method; // Empty when Nmap did not report a method.
 };
 
-struct Device{
-  std::string ip;
-  std::string mac;
-  std::vector<PortInfo> ports;
+struct Device {
+    std::string ip;
+    std::string mac;
+    std::vector<PortInfo> ports;
 
-  // to be filled by the FSM
-  std::string vendor;
-  std::string model;
-  std::string firmware_version;
+    // Empty when identification information is unavailable.
+    std::string vendor;
+    std::string model;
+    std::string firmware_version;
 };
 
-struct scanResult{
+struct ScanResult {
+    std::string scan_id;
+    std::string timestamp;
+    std::string target_network;
     std::string status;
-    std::string error;
+    std::string error; // Empty for a completed scan.
     std::vector<Device> discovered_devices;
-
 };
 
-#endif 
+#endif
