@@ -1,0 +1,28 @@
+{
+  "scan_id": "00000000-0000-4000-8000-000000000003",
+  "timestamp": "2026-12-11T00:00:00+00:00",
+  "target_network": "192.168.1.51",
+  "status": "completed",
+  "error": null,
+  "discovered_devices": [
+    {
+      "ip": "192.168.1.51",
+      "mac": "UNKNOWN",
+      "open_ports": [
+        {
+          "port": 37777,
+          "service": "UNKNOWN",
+          "banner": "UNKNOWN",
+          "cpe": []
+        },
+        {
+          "port": 23,
+          "service": "TELNET",
+          "banner": "Dahua Telnet Service",
+          "cpe": [],
+          "service_method": "probed"
+        }
+      ]
+    }
+  ]
+}

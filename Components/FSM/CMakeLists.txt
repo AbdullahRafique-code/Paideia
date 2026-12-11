@@ -13,4 +13,4 @@ endif()
 include_directories(include)
 include_directories(external)
 
-add_executable(fsm_engine src/main.cpp)
+add_executable(fsm_engine src/main.cpp src/FSMEngine.cpp)

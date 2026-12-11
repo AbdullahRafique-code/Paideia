@@ -1,0 +1,343 @@
+[1mdiff --git a/Components/FSM/CMakeLists.txt b/Components/FSM/CMakeLists.txt[m
+[1mindex 32368e7..703a0ca 100644[m
+[1m--- a/Components/FSM/CMakeLists.txt[m
+[1m+++ b/Components/FSM/CMakeLists.txt[m
+[36m@@ -4,7 +4,11 @@[m [mproject(PaideiaFSM LANGUAGES CXX)[m
+ set(CMAKE_CXX_STANDARD 20)[m
+ set(CMAKE_CXX_STANDARD_REQUIRED ON)[m
+ [m
+[31m-add_compile_options(-Wall -Wextra)[m
+[32m+[m[32mif(MSVC)[m
+[32m+[m[32m    add_compile_options(/W4)[m
+[32m+[m[32melse()[m
+[32m+[m[32m    add_compile_options(-Wall -Wextra)[m
+[32m+[m[32mendif()[m
+ [m
+ include_directories(include)[m
+ include_directories(external)[m
+[1mdiff --git a/Components/FSM/include/Datatypes.hpp b/Components/FSM/include/Datatypes.hpp[m
+[1mindex b2379fa..a50d4db 100644[m
+[1m--- a/Components/FSM/include/Datatypes.hpp[m
+[1m+++ b/Components/FSM/include/Datatypes.hpp[m
+[36m@@ -1,37 +1,36 @@[m
+[31m-[m
+ #ifndef DATATYPES_HPP[m
+ #define DATATYPES_HPP[m
+[31m-// we will define the Device, and PortInfo Structs here[m
+[32m+[m
+[32m+[m[32m#include <cstdint>[m
+ #include <string>[m
+ #include <vector>[m
+[31m-#include <cstdint> // for uint16_t (thanks Chip8 project)[m
+[31m-[m
+ [m
+[31m-[m
+[31m-[m
+[31m-struct PortInfo{[m
+[31m-    uint16_t port; //port number is in the range of 0-65535, so we can use uint16t to store it[m
+[32m+[m[32mstruct PortInfo {[m
+[32m+[m[32m    std::uint16_t port{};[m
+     std::string service;[m
+     std::string banner;[m
+     std::vector<std::string> cpe;[m
+[32m+[m[32m    std::string service_method; // Empty when Nmap did not report a method.[m
+ };[m
+ [m
+[31m-struct Device{[m
+[31m-  std::string ip;[m
+[31m-  std::string mac;[m
+[31m-  std::vector<PortInfo> ports;[m
+[32m+[m[32mstruct Device {[m
+[32m+[m[32m    std::string ip;[m
+[32m+[m[32m    std::string mac;[m
+[32m+[m[32m    std::vector<PortInfo> ports;[m
+ [m
+[31m-  // to be filled by the FSM[m
+[31m-  std::string vendor;[m
+[31m-  std::string model;[m
+[31m-  std::string firmware_version;[m
+[32m+[m[32m    // Empty when identification information is unavailable.[m
+[32m+[m[32m    std::string vendor;[m
+[32m+[m[32m    std::string model;[m
+[32m+[m[32m    std::string firmware_version;[m
+ };[m
+ [m
+[31m-struct scanResult{[m
+[32m+[m[32mstruct ScanResult {[m
+[32m+[m[32m    std::string scan_id;[m
+[32m+[m[32m    std::string timestamp;[m
+[32m+[m[32m    std::string target_network;[m
+     std::string status;[m
+[31m-    std::string error;[m
+[32m+[m[32m    std::string error; // Empty for a completed scan.[m
+     std::vector<Device> discovered_devices;[m
+[31m-[m
+ };[m
+ [m
+[31m-#endif [m
+\ No newline at end of file[m
+[32m+[m[32m#endif[m
+[1mdiff --git a/Components/FSM/include/JsonParser.hpp b/Components/FSM/include/JsonParser.hpp[m
+[1mindex 3af1dc3..f2ceae4 100644[m
+[1m--- a/Components/FSM/include/JsonParser.hpp[m
+[1m+++ b/Components/FSM/include/JsonParser.hpp[m
+[36m@@ -1,90 +1,135 @@[m
+[31m-#[m
+ #pragma once[m
+ [m
+[31m-#include <json.hpp>[m
+ #include <Datatypes.hpp>[m
+[32m+[m[32m#include <json.hpp>[m
+[32m+[m
+ #include <fstream>[m
+ #include <sstream>[m
+[31m-#include <cstdint>[m
+[32m+[m[32m#include <stdexcept>[m
+ #include <string>[m
+[31m-#include <iostream>[m
+ [m
+ using json = nlohmann::json;[m
+ [m
+[31m-//Reading the Json file functio[m
+[31m-std::string readfile(const std::string& path){[m
+[31m-    // open file[m
+[31m-    std::ifstream inputfile(path);[m
+[31m-    [m
+[31m-    //verifying it oppened[m
+[31m-    if(!inputfile.is_open()){[m
+[31m-        std::cerr<<"Error: Couldn't open the json file";[m
+[31m-        return "";[m
+[31m-    }[m
+[31m-                                      [m
+[31m-    //reading it into a stringstream buffer directly [m
+[31m-    std::stringstream buffer_streamer;[m
+[31m-    buffer_streamer<<inputfile.rdbuf();[m
+[31m-[m
+[31m-    //return the buffer[m
+[31m-    return buffer_streamer.str();[m
+[32m+[m[32minline std::string read_file(const std::string& path) {[m
+[32m+[m[32m    std::ifstream input_file(path, std::ios::binary);[m
+[32m+[m[32m    if (!input_file.is_open()) {[m
+[32m+[m[32m        throw std::runtime_error("could not open the file");[m
+[32m+[m[32m    }[m
+[32m+[m
+[32m+[m[32m    std::ostringstream buffer;[m
+[32m+[m[32m    buffer << input_file.rdbuf();[m
+[32m+[m[32m    if (buffer.bad()) {[m
+[32m+[m[32m        throw std::runtime_error("could not read the file");[m
+[32m+[m[32m    }[m
+[32m+[m[32m    return buffer.str();[m
+ }[m
+ [m
+[32m+[m[32minline std::string read_string(const json& object, const char* field) {[m
+[32m+[m[32m    const auto& value = object.at(field);[m
+[32m+[m[32m    if (!value.is_string()) {[m
+[32m+[m[32m        throw std::invalid_argument(std::string(field) + " must be a string");[m
+[32m+[m[32m    }[m
+[32m+[m[32m    return value.get<std::string>();[m
+[32m+[m[32m}[m
+ [m
+[32m+[m[32minline std::string read_optional_string(const json& object, const char* field) {[m
+[32m+[m[32m    const auto value = object.find(field);[m
+[32m+[m[32m    if (value == object.end() || value->is_null()) {[m
+[32m+[m[32m        return {};[m
+[32m+[m[32m    }[m
+[32m+[m[32m    return read_string(object, field);[m
+[32m+[m[32m}[m
+ [m
+[32m+[m[32minline PortInfo parse_port(const json& j) {[m
+[32m+[m[32m    if (!j.is_object()) {[m
+[32m+[m[32m        throw std::invalid_argument("each open_ports entry must be an object");[m
+[32m+[m[32m    }[m
+ [m
+[32m+[m[32m    PortInfo info;[m
+[32m+[m[32m    const auto& number = j.at("port");[m
+[32m+[m[32m    if (!number.is_number_integer() || number < 0 || number > 65535) {[m
+[32m+[m[32m        throw std::invalid_argument("port must be an integer from 0 to 65535");[m
+[32m+[m[32m    }[m
+[32m+[m[32m    info.port = number.get<std::uint16_t>();[m
+[32m+[m[32m    info.service = read_string(j, "service");[m
+[32m+[m[32m    info.banner = read_string(j, "banner");[m
+ [m
+[32m+[m[32m    const auto& cpe = j.at("cpe");[m
+[32m+[m[32m    if (!cpe.is_array()) {[m
+[32m+[m[32m        throw std::invalid_argument("cpe must be an array");[m
+[32m+[m[32m    }[m
+[32m+[m[32m    for (const auto& entry : cpe) {[m
+[32m+[m[32m        if (!entry.is_string()) {[m
+[32m+[m[32m            throw std::invalid_argument("each cpe entry must be a string");[m
+[32m+[m[32m        }[m
+[32m+[m[32m        info.cpe.push_back(entry.get<std::string>());[m
+[32m+[m[32m    }[m
+ [m
+[31m-// defining functions to parse the scan info the the FSM datatype structs[m
+[31m-PortInfo Port_parser(const json &j){[m
+[31m-    PortInfo PI;[m
+[31m-    PI.port = j.at("port").get<uint16_t>();[m
+[31m-    PI.service= j.at("service").get<std::string>();[m
+[31m-    PI.banner = j.at("banner").get<std::string>();[m
+[31m-    PI.cpe= j.at("cpe").get<std::vector<std::string>>();[m
+[32m+[m[32m    if (j.contains("service_method") && !j.at("service_method").is_null()) {[m
+[32m+[m[32m        info.service_method = read_string(j, "service_method");[m
+[32m+[m[32m        if (info.service_method != "table" && info.service_method != "probed") {[m
+[32m+[m[32m            throw std::invalid_argument("service_method must be table or probed");[m
+[32m+[m[32m        }[m
+[32m+[m[32m    }[m
+ [m
+[31m-return PI;[m
+[32m+[m[32m    return info;[m
+ }[m
+ [m
+[32m+[m[32minline Device parse_device(const json& j) {[m
+[32m+[m[32m    if (!j.is_object()) {[m
+[32m+[m[32m        throw std::invalid_argument("each discovered_devices entry must be an object");[m
+[32m+[m[32m    }[m
+ [m
+[31m-Device Device_parser(const json &j){[m
+[31m-[m
+[31m-Device DV;  [m
+[31m-    DV.ip = j.at("ip").get<std::string>();[m
+[31m-    DV.mac = j.at("mac").get<std::string>();[m
+[31m-  //Looping through ports[m
+[31m-  if(j.contains("open_ports")){[m
+[31m-     const auto & port_json_arr=j.at("open_ports");[m
+[31m-     for(int i=0;i<port_json_arr.size();i++)[m
+[31m-    { DV.ports.push_back(Port_parser(port_json_arr[i]));}[m
+[31m-                                }[m
+[32m+[m[32m    Device device;[m
+[32m+[m[32m    device.ip = read_string(j, "ip");[m
+[32m+[m[32m    device.mac = read_string(j, "mac");[m
+ [m
+[31m-  // to be filled by the FSM[m
+[31m-    DV.vendor = j.value("vendor","Unknown");[m
+[31m-    DV.model = j.value("model","Unknown");[m
+[31m-    DV.firmware_version = j.value("frimware_version","Unknown");[m
+[32m+[m[32m    const auto& ports = j.at("open_ports");[m
+[32m+[m[32m    if (!ports.is_array()) {[m
+[32m+[m[32m        throw std::invalid_argument("open_ports must be an array");[m
+[32m+[m[32m    }[m
+[32m+[m[32m    for (const auto& port : ports) {[m
+[32m+[m[32m        device.ports.push_back(parse_port(port));[m
+[32m+[m[32m    }[m
+ [m
+[31m-    [m
+[31m-    [m
+[31m-    return DV;[m
+[32m+[m[32m    device.vendor = read_optional_string(j, "vendor");[m
+[32m+[m[32m    device.model = read_optional_string(j, "model");[m
+[32m+[m[32m    device.firmware_version = read_optional_string(j, "firmware_version");[m
+[32m+[m[32m    return device;[m
+ }[m
+[31m-    [m
+[31m-scanResult scanResult_parser(const json &j){[m
+[31m-[m
+[31m-    scanResult SR;  [m
+ [m
+[31m-        SR.status=j.at("status").get<std::string>();[m
+[31m-        SR.error=j.at("error").is_null() ? "" : j.at("error").get<std::string>(); //if error than log[m
+[32m+[m[32minline ScanResult parse_scan_result(const json& j) {[m
+[32m+[m[32m    if (!j.is_object()) {[m
+[32m+[m[32m        throw std::invalid_argument("scan result must be a JSON object");[m
+[32m+[m[32m    }[m
+ [m
+[31m-        if(j.contains("discovered_devices")){[m
+[31m-            auto & discovered_arr = j.at("discovered_devices");[m
+[31m-            for(int i=0;i<discovered_arr.size();i++){[m
+[31m-                SR.discovered_devices.push_back(Device_parser(discovered_arr[i]));[m
+[31m-            }[m
+[31m-                                              }[m
+[31m-  return SR;[m
+[32m+[m[32m    ScanResult result;[m
+[32m+[m[32m    result.scan_id = read_string(j, "scan_id");[m
+[32m+[m[32m    result.timestamp = read_string(j, "timestamp");[m
+[32m+[m[32m    result.target_network = read_string(j, "target_network");[m
+[32m+[m[32m    result.status = read_string(j, "status");[m
+ [m
+[32m+[m[32m    const auto& error = j.at("error");[m
+[32m+[m[32m    const auto& devices = j.at("discovered_devices");[m
+[32m+[m[32m    if (!devices.is_array()) {[m
+[32m+[m[32m        throw std::invalid_argument("discovered_devices must be an array");[m
+     }[m
+ [m
+[32m+[m[32m    if (result.status == "completed") {[m
+[32m+[m[32m        if (!error.is_null()) {[m
+[32m+[m[32m            throw std::invalid_argument("error must be null for a completed scan");[m
+[32m+[m[32m        }[m
+[32m+[m[32m    } else if (result.status == "failed") {[m
+[32m+[m[32m        result.error = read_string(j, "error");[m
+[32m+[m[32m        if (result.error.empty() || !devices.empty()) {[m
+[32m+[m[32m            throw std::invalid_argument("a failed scan needs an error message and an empty discovered_devices array");[m
+[32m+[m[32m        }[m
+[32m+[m[32m    } else {[m
+[32m+[m[32m        throw std::invalid_argument("status must be completed or failed");[m
+[32m+[m[32m    }[m
+ [m
+[31m-    [m
+[32m+[m[32m    for (const auto& device : devices) {[m
+[32m+[m[32m        result.discovered_devices.push_back(parse_device(device));[m
+[32m+[m[32m    }[m
+[32m+[m[32m    return result;[m
+[32m+[m[32m}[m
+[1mdiff --git a/Components/FSM/src/main.cpp b/Components/FSM/src/main.cpp[m
+[1mindex 382532d..fd4bbc9 100644[m
+[1m--- a/Components/FSM/src/main.cpp[m
+[1m+++ b/Components/FSM/src/main.cpp[m
+[36m@@ -1,26 +1,37 @@[m
+[31m-#include<Datatypes.hpp>[m
+[31m-#include<JsonParser.hpp>[m
+[31m-#include<cstdint>[m
+[32m+[m[32m#include <JsonParser.hpp>[m
+ [m
+[31m-int main(){[m
+[31m-    //hardcoded for now, later command line args[m
+[31m-    std::string path = "../samplescan/sample_scan_result.json";[m
+[31m-    // we need to see the Json file and parse it to the function defined in JsonParser[m
+[31m-    std::string file_Content = readfile(path);[m
+[32m+[m[32m#include <exception>[m
+[32m+[m[32m#include <iostream>[m
+ [m
+[31m-    json file_Content_json = json::parse(file_Content);[m
+[31m-[m
+[31m-    //testing[m
+[31m-    scanResult result = scanResult_parser(file_Content_json);[m
+[31m-[m
+[31m-    std::cout<<"Status: "<<result.status<<"\n";[m
+[31m-    std::cout<<"Device found: "<<result.discovered_devices.size()<<"\n";[m
+[31m-    for(const auto &d : result.discovered_devices){[m
+[31m-        std::cout<<""<<d.ip<<" ("<<d.mac<<") - "<<d.ports.size()<< " open ports\n";[m
+[32m+[m[32mint main(int argc, char* argv[]) {[m
+[32m+[m[32m    if (argc != 2) {[m
+[32m+[m[32m        std::cerr << "Usage: fsm_engine <scan.json>\n";[m
+[32m+[m[32m        return 2;[m
+     }[m
+ [m
+[31m-[m
+[31m-[m
+[32m+[m[32m    try {[m
+[32m+[m[32m        const json scan_json = json::parse(read_file(argv[1]));[m
+[32m+[m[32m        const ScanResult result = parse_scan_result(scan_json);[m
+[32m+[m
+[32m+[m[32m        std::cout << "Status: " << result.status << '\n'[m
+[32m+[m[32m                  << "Scan ID: " << result.scan_id << '\n'[m
+[32m+[m[32m                  << "Timestamp: " << result.timestamp << '\n'[m
+[32m+[m[32m                  << "Target network: " << result.target_network << '\n';[m
+[32m+[m
+[32m+[m[32m        if (result.status == "failed") {[m
+[32m+[m[32m            std::cerr << "Scan failed: " << result.error << '\n';[m
+[32m+[m[32m            return 1;[m
+[32m+[m[32m        }[m
+[32m+[m
+[32m+[m[32m        std::cout << "Devices found: " << result.discovered_devices.size() << '\n';[m
+[32m+[m[32m        for (const auto& device : result.discovered_devices) {[m
+[32m+[m[32m            std::cout << device.ip << " (" << device.mac << ") - "[m
+[32m+[m[32m                      << device.ports.size() << " open ports\n";[m
+[32m+[m[32m        }[m
+[32m+[m[32m    } catch (const std::exception& error) {[m
+[32m+[m[32m        std::cerr << "Could not load scan JSON from " << argv[1] << ": " << error.what() << '\n';[m
+[32m+[m[32m        return 2;[m
+[32m+[m[32m    }[m
+ [m
+     return 0;[m
+[31m-}[m
+\ No newline at end of file[m
+[32m+[m[32m}[m

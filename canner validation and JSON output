@@ -1,0 +1,356 @@
+[1mdiff --git a/Components/Scanner/s_scanner.py b/Components/Scanner/s_scanner.py[m
+[1mindex 07d20d1..e1a0d29 100644[m
+[1m--- a/Components/Scanner/s_scanner.py[m
+[1m+++ b/Components/Scanner/s_scanner.py[m
+[36m@@ -1,165 +1,170 @@[m
+[31m-# This is our nmap integrate network scanner but without the nmap dependency. It uses the socket library to scan for open ports on a given host.[m
+[31m-[m
+[31m-import subprocess # to run nmap from cmd[m
+[31m-import xml.etree.ElementTree as ET [m
+[31m-import json [m
+[31m-import uuid # scan id[m
+[31m-import datetime # timestamp[m
+[31m-# Function to run nmap scan and return the results in XML format[m
+[31m-def run_network_scan(target_subnet):[m
+[31m-    # it runs the nmap command with the specified target subnet and outputs the results in XML format[m
+[31m-    # for specfic ports   [m
+[31m-    print(f"Running nmap scan on {target_subnet}")[m
+[31m-    nmap_cmd=["nmap","-n","-sS","-sV","--open",[m
+[31m-              [m
+[31m-              "-T4","--max-retries","3","--host-timeout","2m", # new flags to speed up the scan and reduce the number of retries and timeout for each host[m
+[31m-        "-p","21,22,23,80,443,554,161,8000,8080,8443,37777,35000", # ports to scan for[m
+[31m-        "-oX","-",target_subnet][m
+[31m-[m
+[31m-    # response schema[m
+[31m-    response_schema={[m
+[31m-        "scan_id":str(uuid.uuid4()),[m
+[31m-        "timestamp":datetime.datetime.now(datetime.timezone.utc).isoformat(),[m
+[31m-        "target_network":target_subnet,[m
+[31m-        "status":"success",[m
+[31m-        "error":None,[m
+[31m-        "discovered_devices":[][m
+[31m-    }[m
+[31m-[m
+[31m-[m
+[31m-    try:[m
+[31m-        # Run the nmap command and capture the output (raw byte stream)[m
+[31m-        # in a pipe to be processed later, rather than displaying on screen[m
+[31m-        # [m
+[31m-        cmd_result=subprocess.run(nmap_cmd,stdout=subprocess.PIPE,stderr=subprocess.PIPE)[m
+[31m-[m
+[31m-        if cmd_result.returncode != 0: #failed to run nmap command[m
+[31m-            # extracting the error message[m
+[31m-            err_text=cmd_result.stderr.decode('utf-8').strip()[m
+[31m-             #check if the error is because of lack of root privileges,[m
+[31m-            if "requires root" in err_text.lower() or "privileges" in err_text.lower():[m
+[31m-                err_text="error:Nmap requires root privileges to run. Please run the script as root/Admin."[m
+[31m-[m
+[31m-            response_schema["status"]="failed"[m
+[31m-            response_schema["error"]=err_text[m
+[31m-            return json.dumps(response_schema,indent=2)[m
+[31m-                [m
+[31m-[m
+[31m-        # Parse the XML output from nmap into a DOM tree in Mem[m
+[31m-        root=ET.fromstring(cmd_result.stdout)[m
+[31m-        discovered_devices=[][m
+[31m-[m
+[31m-        # Traverse the XML tree to extract information about each host[m
+[31m-        for host in root.findall('host'):[m
+[31m-            #ensuring host is up[m
+[31m-            status=host.find('status')[m
+[31m-            if status.get('state') != 'up':[m
+[31m-                continue[m
+[31m-[m
+[31m-            # ip address and mac address are initialized to None and Unknown respectively, in case they are not found in the XML output[m
+[31m-            # ip is None so that we can check if it was found or not (skip if not found), and mac is set to 'Unknown' as a default value[m
+[31m-            ip_address=None[m
+[31m-            mac_address='Unknown'[m
+[31m-[m
+[31m-            # Extract the IP addresses and MAC addresses[m
+[31m-            # the loop loops through the XML elements, and each has only 1 tag so we check for 1 at a time[m
+[31m-            for address in host.findall('address'):[m
+[31m-                addr_type=address.get('addrtype')[m
+[31m-                if addr_type=='ipv4':[m
+[31m-                    ip_address=address.get('addr')[m
+[31m-                elif addr_type=='mac':[m
+[31m-                    mac_address=address.get('addr')[m
+[31m-[m
+[31m-            # If no IP address was found, skip this host[m
+[31m-            if ip_address is None:[m
+[32m+[m[32m# Runs Nmap and converts its XML output into Paideia's scan JSON.[m
+[32m+[m
+[32m+[m[32mimport argparse[m
+[32m+[m[32mimport datetime[m
+[32m+[m[32mimport ipaddress[m
+[32m+[m[32mimport json[m
+[32m+[m[32mimport subprocess[m
+[32m+[m[32mimport sys[m
+[32m+[m[32mimport uuid[m
+[32m+[m[32mimport xml.etree.ElementTree as ET[m
+[32m+[m
+[32m+[m
+[32m+[m[32mdef parse_nmap_xml(xml_output):[m
+[32m+[m[32m    """Extract IPv4 host and open-port observations from Nmap XML."""[m
+[32m+[m[32m    root = ET.fromstring(xml_output)[m
+[32m+[m[32m    if root.tag != 'nmaprun':[m
+[32m+[m[32m        raise ValueError("Expected an Nmap XML document.")[m
+[32m+[m
+[32m+[m[32m    finished = root.find('runstats/finished')[m
+[32m+[m[32m    if finished is None:[m
+[32m+[m[32m        raise ValueError("Nmap XML is missing the scan completion record.")[m
+[32m+[m[32m    if finished.get('exit') == 'error':[m
+[32m+[m[32m        raise ValueError(finished.get('errormsg') or "Nmap reported a scan failure in its XML.")[m
+[32m+[m
+[32m+[m[32m    discovered_devices = [][m
+[32m+[m[32m    for host_number, host in enumerate(root.findall('host'), start=1):[m
+[32m+[m[32m        status = host.find('status')[m
+[32m+[m[32m        host_state = status.get('state') if status is not None else None[m
+[32m+[m[32m        if host_state not in ('up', 'down', 'unknown', 'skipped'):[m
+[32m+[m[32m            print(f"Skipping Nmap host #{host_number}: missing or invalid host state.", file=sys.stderr)[m
+[32m+[m[32m            continue[m
+[32m+[m[32m        if host_state != 'up':[m
+[32m+[m[32m            continue[m
+[32m+[m
+[32m+[m[32m        ip_address = None[m
+[32m+[m[32m        mac_address = 'UNKNOWN'[m
+[32m+[m[32m        for address in host.findall('address'):[m
+[32m+[m[32m            addr_type = address.get('addrtype')[m
+[32m+[m[32m            if addr_type == 'ipv4':[m
+[32m+[m[32m                ip_address = address.get('addr')[m
+[32m+[m[32m            elif addr_type == 'mac':[m
+[32m+[m[32m                mac_address = address.get('addr') or 'UNKNOWN'[m
+[32m+[m
+[32m+[m[32m        try:[m
+[32m+[m[32m            ipaddress.IPv4Address(ip_address)[m
+[32m+[m[32m        except ValueError:[m
+[32m+[m[32m            print(f"Skipping Nmap host #{host_number}: missing or invalid IPv4 address.", file=sys.stderr)[m
+[32m+[m[32m            continue[m
+[32m+[m
+[32m+[m[32m        open_ports = [][m
+[32m+[m[32m        for port in host.findall('ports/port'):[m
+[32m+[m[32m            state = port.find('state')[m
+[32m+[m[32m            port_state = state.get('state') if state is not None else None[m
+[32m+[m[32m            if port_state != 'open':[m
+[32m+[m[32m                if port_state not in ('closed', 'filtered', 'unfiltered', 'open|filtered', 'closed|filtered'):[m
+[32m+[m[32m                    print(f"Skipping Nmap port record on {ip_address}: missing or invalid port state.", file=sys.stderr)[m
+                 continue[m
+ [m
+[31m-            # Extract the open ports and their service information[m
+[31m-            print(f"Scanning host {ip_address} with MAC {mac_address}...")[m
+[31m-            open_ports=[][m
+[31m-            # find the ports node in the XML tree for this host[m
+[31m-            ports_node=host.find('ports')[m
+[31m-[m
+[31m-            if ports_node is not None:[m
+[31m-                # for each port node, check if the state is 'open' and if so, extract the port number and service information[m
+[31m-                for port in ports_node.findall('port'):[m
+[31m-                    if port.find('state').get('state')=='open':[m
+[31m-                         port_id=int(port.get('portid'))[m
+[31m-[m
+[31m-                         service_node=port.find('service')[m
+[31m-                         service_name='Unknown'[m
+[31m-                         banner=''[m
+[31m-                         cpe_list=[][m
+[31m-[m
+[31m-                         #if service node is found, extract the service name and version, otherwise set them to 'Unknown'[m
+[31m-                         if service_node is not None:[m
+[31m-                             service_name=service_node.get('name','Unknown').upper()[m
+[31m-                             product=service_node.get('product','')[m
+[31m-                             version=service_node.get('version','')[m
+[31m-                             extra_info=service_node.get('extrainfo','')[m
+[31m-[m
+[31m-                             #Extracting the CPE (Common Platform Enumeration) information if available [m
+[31m-                             # to easily fingerprint the device in the Database[m
+[31m-                             for cpe in service_node.findall('cpe'):[m
+[31m-                                 if cpe.text:[m
+[31m-                                     cpe_list.append(cpe.text)[m
+[31m-[m
+[31m-                             #constructing the banner string by concatenating the product, version[m
+[31m-                             banner_parts=[product,version][m
+[31m-                             if extra_info:[m
+[31m-                                 banner_parts.append(extra_info)[m
+[31m-[m
+[31m-                             banner=' '.join(filter(None,banner_parts)).strip()[m
+[31m-[m
+[31m-                         else:[m
+[31m-                                service_name='Unknown'[m
+[31m-                                banner='Unknown'[m
+[31m-                                cpe_list=[][m
+[31m-[m
+[31m-                         open_ports.append({[m
+[31m-                                 "port":port_id,[m
+[31m-                                "service":service_name,[m
+[31m-                                 "banner":banner if banner else service_name,[m
+[31m-                                 "cpe": cpe_list[m
+[31m-                             })[m
+[31m-            if not open_ports:[m
+[32m+[m[32m            try:[m
+[32m+[m[32m                port_id = int(port.get('portid', ''))[m
+[32m+[m[32m                if not 0 <= port_id <= 65535:[m
+[32m+[m[32m                    raise ValueError[m
+[32m+[m[32m            except ValueError:[m
+[32m+[m[32m                print(f"Skipping Nmap port record on {ip_address}: missing or invalid port number.", file=sys.stderr)[m
+                 continue[m
+ [m
+[31m-            # Append the discovered device information to the list[m
+[31m-            print(f"Discovered device: IP={ip_address}, MAC={mac_address}, Open Ports={len(open_ports)}")[m
+[31m-            discovered_devices.append({[m
+[31m-[m
+[31m-                "ip":ip_address,[m
+[31m-                "mac":mac_address,[m
+[31m-                "open_ports":open_ports,[m
+[31m-    [m
+[31m-            })[m
+[32m+[m[32m            service_node = port.find('service')[m
+[32m+[m[32m            service_name = 'UNKNOWN'[m
+[32m+[m[32m            banner = 'UNKNOWN'[m
+[32m+[m[32m            cpe_list = [][m
+[32m+[m[32m            service_method = None[m
+[32m+[m[32m            if service_node is not None:[m
+[32m+[m[32m                service_name = (service_node.get('name') or 'UNKNOWN').upper()[m
+[32m+[m[32m                product = service_node.get('product', '')[m
+[32m+[m[32m                version = service_node.get('version', '')[m
+[32m+[m[32m                extra_info = service_node.get('extrainfo', '')[m
+[32m+[m[32m                banner = ' '.join(filter(None, [product, version, extra_info])).strip() or 'UNKNOWN'[m
+[32m+[m[32m                for cpe in service_node.findall('cpe'):[m
+[32m+[m[32m                    if cpe.text and cpe.text.strip():[m
+[32m+[m[32m                        cpe_list.append(cpe.text.strip())[m
+[32m+[m[32m                service_method = service_node.get('method')[m
+[32m+[m
+[32m+[m[32m            port_info = {[m
+[32m+[m[32m                "port": port_id,[m
+[32m+[m[32m                "service": service_name,[m
+[32m+[m[32m                "banner": banner,[m
+[32m+[m[32m                "cpe": cpe_list,[m
+[32m+[m[32m            }[m
+[32m+[m[32m            if service_method in ('table', 'probed'):[m
+[32m+[m[32m                port_info["service_method"] = service_method[m
+[32m+[m
+[32m+[m[32m            open_ports.append(port_info)[m
+[32m+[m
+[32m+[m[32m        if not open_ports:[m
+[32m+[m[32m            continue[m
+[32m+[m
+[32m+[m[32m        discovered_devices.append({[m
+[32m+[m[32m            "ip": ip_address,[m
+[32m+[m[32m            "mac": mac_address,[m
+[32m+[m[32m            "open_ports": open_ports,[m
+[32m+[m[32m        })[m
+[32m+[m
+[32m+[m[32m    return discovered_devices[m
+ [m
+ [m
+[32m+[m[32mdef run_network_scan(target_subnet):[m
+[32m+[m[32m    """Return scan JSON for an IPv4 target the caller has explicit permission to scan."""[m
+[32m+[m[32m    response_schema = {[m
+[32m+[m[32m        "scan_id": str(uuid.uuid4()),[m
+[32m+[m[32m        "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),[m
+[32m+[m[32m        "target_network": target_subnet if isinstance(target_subnet, str) else "",[m
+[32m+[m[32m        "status": "failed",[m
+[32m+[m[32m        "error": None,[m
+[32m+[m[32m        "discovered_devices": [],[m
+[32m+[m[32m    }[m
+ [m
+[32m+[m[32m    try:[m
+[32m+[m[32m        if not isinstance(target_subnet, str):[m
+[32m+[m[32m            raise ValueError[m
+[32m+[m[32m        if '/' in target_subnet:[m
+[32m+[m[32m            network = ipaddress.IPv4Network(target_subnet)[m
+[32m+[m[32m            if target_subnet != network.with_prefixlen:[m
+[32m+[m[32m                raise ValueError[m
+[32m+[m[32m        else:[m
+[32m+[m[32m            ipaddress.IPv4Address(target_subnet)[m
+[32m+[m[32m    except ValueError:[m
+[32m+[m[32m        response_schema["error"] = "Provide an IPv4 address or an IPv4 network in CIDR notation."[m
+[32m+[m[32m        return json.dumps(response_schema, indent=2)[m
+[32m+[m
+[32m+[m[32m    nmap_cmd = ["nmap", "-n", "-sS", "-sV", "--open",[m
+[32m+[m[32m                "-T4", "--max-retries", "3", "--host-timeout", "2m",[m
+[32m+[m[32m                "-p", "21,22,23,80,443,554,161,8000,8080,8443,37777,35000",[m
+[32m+[m[32m                "-oX", "-", target_subnet][m
+ [m
+[31m-        response_schema["discovered_devices"]=discovered_devices[m
+[31m-        response_schema["status"] = "completed" # Updated status flag[m
+[31m-        return json.dumps(response_schema,indent=2)[m
+[31m-[m
+[31m-[m
+[31m-    except ET.ParseError as e:[m
+[31m-        response_schema["status"]="failed"[m
+[31m-        response_schema["error"]=f"XML Parsing error: {str(e)}"[m
+[31m-        return json.dumps(response_schema,indent=2)[m
+[31m-    [m
+[31m-    except subprocess.SubprocessError as e:[m
+[31m-            response_schema["status"]="failed"[m
+[31m-            response_schema["error"]=f"Subprocess scanner error: {str(e)}"[m
+[31m-            return json.dumps(response_schema,indent=2)[m
+[31m-[m
+[31m-[m
+[31m-    except Exception as e:[m
+[31m-        response_schema["status"]="failed"[m
+[31m-        response_schema["error"]=f"Unexpected scanner error: {str(e)}"[m
+[31m-        return json.dumps(response_schema,indent=2)[m
+[32m+[m[32m    try:[m
+[32m+[m[32m        print(f"Running nmap scan on {target_subnet}", file=sys.stderr)[m
+[32m+[m[32m        cmd_result = subprocess.run(nmap_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)[m
+ [m
+[31m-if __name__=="__main__":[m
+[31m-    #executing the scan[m
+[31m-    result=run_network_scan("192.168.1.0/24") #ip addresses to target for scanning[m
+[31m-    print(result)[m
+\ No newline at end of file[m
+[32m+[m[32m        if cmd_result.returncode != 0:[m
+[32m+[m[32m            err_text = cmd_result.stderr.decode('utf-8', errors='replace').strip()[m
+[32m+[m[32m            if "requires root" in err_text.lower() or "privileges" in err_text.lower():[m
+[32m+[m[32m                err_text = "Nmap needs elevated privileges for this scan."[m
+[32m+[m[32m            response_schema["error"] = err_text or f"Nmap exited with code {cmd_result.returncode}."[m
+[32m+[m[32m        else:[m
+[32m+[m[32m            response_schema["discovered_devices"] = parse_nmap_xml(cmd_result.stdout)[m
+[32m+[m[32m            response_schema["status"] = "completed"[m
+[32m+[m[32m    except FileNotFoundError:[m
+[32m+[m[32m        response_schema["error"] = "Nmap was not found. Install it and make sure it is on PATH."[m
+[32m+[m[32m    except (OSError, subprocess.SubprocessError) as error:[m
+[32m+[m[32m        response_schema["error"] = f"Could not run Nmap: {error}"[m
+[32m+[m[32m    except ET.ParseError as error:[m
+[32m+[m[32m        response_schema["error"] = f"Could not parse Nmap XML: {error}"[m
+[32m+[m[32m    except ValueError as error:[m
+[32m+[m[32m        response_schema["error"] = str(error)[m
+[32m+[m
+[32m+[m[32m    return json.dumps(response_schema, indent=2)[m
+[32m+[m
+[32m+[m
+[32m+[m[32mif __name__ == "__main__":[m
+[32m+[m[32m    parser = argparse.ArgumentParser(description="Collect observations from an authorized local IPv4 target.")[m
+[32m+[m[32m    parser.add_argument("target_subnet", help="IPv4 address or network in CIDR notation")[m
+[32m+[m[32m    parser.add_argument("--authorized", action="store_true",[m
+[32m+[m[32m                        help="Confirm you have permission to scan the specified target")[m
+[32m+[m[32m    args = parser.parse_args()[m
+[32m+[m[32m    if not args.authorized:[m
+[32m+[m[32m        parser.error("--authorized is required to confirm permission for the specified target")[m
+[32m+[m
+[32m+[m[32m    result = run_network_scan(args.target_subnet)[m
+[32m+[m[32m    print(result)[m
+[32m+[m[32m    sys.exit(0 if json.loads(result)["status"] == "completed" else 1)[m
+[1mdiff --git a/README.md b/README.md[m
+[1mindex b92f01a..344ac7b 100644[m
+[1m--- a/README.md[m
+[1m+++ b/README.md[m
+[36m@@ -11,3 +11,19 @@[m [mpython Components/GUI/main.py[m
+ ```[m
+ [m
+ The current GUI displays sample data.[m
+[32m+[m
+[32m+[m[32m## Scanner and scan JSON[m
+[32m+[m
+[32m+[m[32mThe scanner uses the installed Nmap executable. Its CLI requires an explicit local IPv4 address or CIDR network and the `--authorized` flag to confirm permission for that target. Python callers must obtain explicit permission for the target before calling `run_network_scan(target_subnet)`. The scanner checks the address format. Authorization comes from the user or caller.[m
+[32m+[m
+[32m+[m[32m`run_network_scan(target_subnet)` returns a JSON string. It calls `parse_nmap_xml(xml_output)` to turn captured XML into device and port observations. The CLI writes the result to stdout and sends progress and diagnostics to stderr.[m
+[32m+[m
+[32m+[m[32m| Level | Fields |[m
+[32m+[m[32m| --- | --- |[m
+[32m+[m[32m| Scan | `scan_id` (UUID string), `timestamp` (UTC scan start), `target_network`, `status`, `error`, `discovered_devices` |[m
+[32m+[m[32m| Device | `ip` (IPv4), `mac`, `open_ports`. The contract permits optional `vendor`, `model`, and `firmware_version` when known. |[m
+[32m+[m[32m| Port | `port` (integer), `service`, `banner`, `cpe` (array of strings), and optional `service_method` (`table` or `probed`) when Nmap reports it. |[m
+[32m+[m
+[32m+[m[32mA `completed` result has `error: null` and may contain zero devices. A `failed` result has an error message and an empty device array. The scanner uses `UNKNOWN` for missing MAC, service, or banner text and omits unavailable device identity fields. The banner combines available Nmap service details. An open port, service name, or service version is an observation and does not establish CCTV identity, firmware version, or a vulnerability.[m
+[32m+[m
+[32m+[m[32mThe [sample scan](Components/FSM/SampleScan/sample_scan_result.json) is an offline example. It predates the optional `service_method` field.[m
