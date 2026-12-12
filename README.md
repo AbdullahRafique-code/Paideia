@@ -7,10 +7,22 @@ Use Python with Tk support. Install CustomTkinter and launch the GUI from the re
 
 ```powershell
 python -m pip install customtkinter
-python Components/GUI/main.py
+python -m Components.GUI.main
 ```
 
-The current GUI displays sample data.
+Network Scan opens in Offline Sample mode with the original bundled scan selected. Choose another saved JSON file with Browse. Configure the FSM executable with PAIDEIA_FSM_ENGINE or the executable field. The default is build/fsm/Release/fsm_engine.exe.
+
+Run the offline GUI tests with a Tk-enabled Python after building the engine. Use the same PAIDEIA_FSM_ENGINE setting if the executable is elsewhere.
+
+    python -B -m unittest -v Components.GUI.test_gui
+
+## Saved runs
+
+The GUI saves each attempt to `%LOCALAPPDATA%\Paideia\paideia.sqlite3`. Open Devices & Findings → Saved Runs to reopen a result after restarting. Keep private scan JSON outside the checkout or under the ignored `local-data/` directory.
+
+Run the SQLite tests from the repository root. Set `PAIDEIA_FSM_ENGINE` to your compiled executable to include the offline engine round-trip checks.
+
+    python -B -m unittest -v Components.Database.test_database
 
 ## Scanner and scan JSON
 
