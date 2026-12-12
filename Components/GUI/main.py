@@ -9,6 +9,7 @@ import customtkinter as ctk
 
 from Components.Database.database import DEFAULT_DB_PATH, list_runs, load_run, save_run
 from Components.orchestrator import analyze_sample, scan_and_analyze
+from Components.Scanner.s_scanner import validate_lan_target
 
 # ---------------- SETTINGS ----------------
 # Basic application appearance and window settings
@@ -36,6 +37,7 @@ ASSESSMENT_LABELS = {
 mode = ctk.StringVar(master=app, value=OFFLINE)
 sample_path = ctk.StringVar(master=app, value=str(DEFAULT_SAMPLE))
 engine_path = ctk.StringVar(master=app, value=os.environ.get("PAIDEIA_FSM_ENGINE") or str(DEFAULT_ENGINE))
+catalogue_path = ctk.StringVar(master=app, value=os.environ.get("PAIDEIA_CATALOGUE", ""))
 target = ctk.StringVar(master=app, value="")
 authorized = ctk.BooleanVar(master=app, value=False)
 
@@ -74,8 +76,12 @@ def device_results():
 def identity_label(assessment):
     if assessment is None:
         return "Identity unavailable"
+    if assessment.get("identity") == "conflicting":
+        return "Conflicting identity evidence"
     if assessment.get("identity") == "cctv_candidate":
-        return "CCTV candidate"
+        labels = {"ip_camera": "IP camera", "nvr": "NVR", "dvr": "DVR"}
+        category = labels.get(assessment.get("device_type"))
+        return f"CCTV candidate · {category}" if category else "CCTV candidate"
     return "Unknown device"
 
 
@@ -177,7 +183,7 @@ def show_dashboard():
     )
     cards_frame.pack(fill="x", padx=27)
 
-    create_card(cards_frame, "HOSTS", str(len(rows)) if has_hosts else "—", "Discovered IP addresses", 0)
+    create_card(cards_frame, "HOSTS", str(len(rows)) if has_hosts else "—", "Reported IP addresses", 0)
     create_card(cards_frame, "CCTV CANDIDATES", str(candidates) if assessed else "—", "Based on available identity evidence", 1)
     create_card(cards_frame, "POLICY OBSERVATIONS", str(observations) if assessed else "—", "From evaluated services", 2)
 
@@ -298,8 +304,11 @@ def show_scan():
     file_entry("FSM executable", engine_path, 0, [("Executables", "*.exe"), ("All files", "*")])
     if mode.get() == OFFLINE:
         file_entry("Saved scan JSON", sample_path, 2, [("JSON files", "*.json"), ("All files", "*")])
+        file_entry("Optional offline catalogue (read-only)", catalogue_path, 4, [("SQLite catalogue", "*.db")])
     else:
-        ctk.CTkLabel(inputs, text="LAN address or CIDR", font=("Arial", 13, "bold")).grid(
+        boundary = os.environ.get("PAIDEIA_AUTHORIZED_LAN", "").strip() or "set PAIDEIA_AUTHORIZED_LAN first"
+        ctk.CTkLabel(inputs, text=f"LAN address or CIDR · Configured boundary: {boundary}",
+                     font=("Arial", 13, "bold")).grid(
             row=2, column=0, sticky="w")
         target_entry = ctk.CTkEntry(inputs)
         target_entry.configure(textvariable=target)
@@ -334,10 +343,13 @@ def reset_authorization(*_):
     authorized.set(False)
 
 
-def run_scan_job(operation, value, executable, source, label, db_path):
+def run_scan_job(operation, value, executable, source, label, db_path, catalogue=""):
     """Run the backend and save the attempt before handing it back to Tk."""
     try:
-        result = operation(value, executable)
+        if source == "offline_sample" and catalogue:
+            result = operation(value, executable, catalogue_path=catalogue)
+        else:
+            result = operation(value, executable)
     except Exception as error:
         result = {"scan": None, "analysis": None, "exit_code": 2,
                   "error": str(error), "diagnostics": ""}
@@ -388,6 +400,11 @@ def start_scan():
 
     if not offline:
         authorized.set(False)
+        try:
+            validate_lan_target(value)
+        except ValueError as error:
+            scan_status_label.configure(text=str(error))
+            return
     last_result = None
     saved_run_summary = ""
     result_source = f"Offline sample ({Path(value).name})" if offline else f"Live scan ({value})"
@@ -397,7 +414,8 @@ def start_scan():
     scan_button.configure(state="disabled")
     operation = analyze_sample if offline else scan_and_analyze
     source = "offline_sample" if offline else "live"
-    start_worker(run_scan_job, (operation, value, executable, source, result_source, database_path), finish_scan)
+    catalogue = catalogue_path.get().strip() if offline else ""
+    start_worker(run_scan_job, (operation, value, executable, source, result_source, database_path, catalogue), finish_scan)
 
 
 def poll_scan(output, finished):
@@ -421,6 +439,8 @@ def finish_scan(outcome, worker_error):
     else:
         last_result, save_error = outcome
         operation_status = scan_result_message(last_result)
+        if ((last_result.get("analysis") or {}).get("catalogue") or {}).get("status") == "unavailable":
+            operation_status += "\nCatalogue unavailable. See Devices & Findings for details."
         if save_error:
             operation_status += f"\nCould not save this run. The current result remains available. {save_error}"
     refresh_result_screen()
@@ -444,11 +464,22 @@ def scan_result_message(result):
         return f"{result_source}: {message}" + (f"\n{details}" if details and details != message else "")
     if result["exit_code"] == 1:
         return f"{result_source}: Scan failed. {scan.get('error') or analysis.get('error')}"
-    if analysis.get("analysis_status") == "partial":
-        return f"{result_source}: Assessment returned with device errors. Open Devices & Findings for details."
-    if not scan.get("discovered_devices"):
-        return f"{result_source}: Scan completed. No hosts were discovered."
-    return f"{result_source}: Assessment finished. Open Devices & Findings for individual outcomes."
+    devices = analysis.get("devices", [])
+    no_candidates = (any(d.get("identity") == "unknown" and d.get("analysis_status") != "failed" for d in devices)
+                     and not any(d.get("identity") == "cctv_candidate" for d in devices))
+    notice = "No CCTV candidates were identified from the available evidence." if no_candidates else ""
+    if scan.get("observation_status") == "incomplete":
+        errors = " Device assessment errors also occurred." if analysis.get("analysis_status") == "partial" else ""
+        message = f"{result_source}: Incomplete observations.{errors} See scanner warnings in Devices & Findings."
+    elif analysis.get("analysis_status") == "partial":
+        message = f"{result_source}: Assessment returned with device errors. Open Devices & Findings for details."
+    elif not scan.get("discovered_devices"):
+        return f"{result_source}: Scan completed. No host records were reported within the scan scope."
+    elif notice:
+        return f"{result_source}: {notice} Review the reported hosts in Devices & Findings."
+    else:
+        return f"{result_source}: Analysis finished. Open Devices & Findings for individual outcomes."
+    return f"{message} {notice}" if notice else message
 
 
 def close_app():
@@ -471,17 +502,38 @@ def show_devices():
     summary = ctk.CTkFrame(content, corner_radius=12)
     summary.pack(fill="x", padx=35, pady=(0, 12))
     rows = device_results()
-    detail_label(summary, f"{len(rows)} discovered host(s)" if rows else "Device results", 18)
+    detail_label(summary, f"{len(rows)} reported host(s)" if rows else "Device results", 18)
     if result_source:
         detail_label(summary, result_source)
     if saved_run_summary:
         detail_label(summary, saved_run_summary)
     detail_label(summary, operation_status.removeprefix(f"{result_source}: "))
 
-    if not rows:
+    analysis = (last_result or {}).get("analysis") or {}
+    counts = analysis.get("device_status_counts")
+    catalogue = analysis.get("catalogue")
+    if catalogue and catalogue["status"] == "ready":
+        feed = catalogue["latest_nvd_feed"] or "unknown"
+        detail_label(summary, f"Offline catalogue · import {catalogue['run_id']} · latest NVD feed {feed} · "
+                     f"inventory review {analysis['cve_status'].replace('_', ' ')}")
+    elif catalogue:
+        detail_label(summary, f"Catalogue unavailable · {catalogue['error']}")
+    if rows and counts:
+        detail_label(summary, f"Device assessments · {counts['completed']} completed, {counts['partial']} partial, "
+                     f"{counts['insufficient_evidence']} with insufficient evidence, {counts['failed']} failed.")
+
+    scan = (last_result or {}).get("scan") or {}
+    warnings = scan.get("warnings")
+    if not isinstance(warnings, list):
+        warnings = []
+    if not rows and not warnings:
         return
     device_list = ctk.CTkScrollableFrame(content, fg_color="transparent")
     device_list.pack(fill="both", expand=True, padx=35, pady=(0, 15))
+    if warnings:
+        detail_label(device_list, "Scanner warnings", 17)
+        for warning in warnings:
+            detail_label(device_list, str(warning))
     for ip, records, assessment in rows:
         create_device_card(device_list, ip, records, assessment)
 
@@ -495,6 +547,8 @@ def format_utc(timestamp):
 
 def saved_assessment_status(run):
     state = run["analysis_status"]
+    if state == "completed":
+        return "Analysis finished · see individual device assessments"
     if state == "not_run":
         return "Assessment not run"
     return ASSESSMENT_LABELS.get(state, "Assessment unavailable")
@@ -630,9 +684,35 @@ def show_device_details(ip, records, assessment):
                                f"{assessment['ports_observed']} observed ports")
         if assessment.get("error"):
             detail_label(overview, assessment["error"])
+        elif assessment.get("identity_reason"):
+            detail_label(overview, assessment["identity_reason"])
+        field = {"cpe": "CPE", "device_type_hint": "Device type hint", "product": "Service product"}
         for entry in assessment.get("identity_evidence", []):
             detail_label(overview, f"Identity evidence on port {entry['port']} · "
-                                   f"{entry['field'].upper()} {entry['value']}")
+                                   f"{field.get(entry['field'], entry['field'])}: {entry['value']}")
+        # Older saved runs predate rule-level coverage.
+        coverage = assessment.get("coverage")
+        if coverage and assessment["analysis_status"] == "failed":
+            detail_label(overview, "Policy evaluation unavailable for this device.")
+        elif coverage:
+            detail_label(overview, f"Policy rules evaluated: {coverage['rules_evaluated']} of "
+                         f"{coverage['rules_applicable']} · {coverage['rules_matched']} matched · "
+                         f"{coverage['rules_insufficient_evidence']} with insufficient evidence")
+            for rule in assessment["rule_results"]:
+                outcome = rule["outcome"].replace("_", " ")
+                detail_label(overview, f"{rule['rule_id']} · {outcome}. {rule['reason']}")
+        review = assessment.get("cve_assessment")
+        if review and review["status"] != "not_evaluated":
+            detail_label(overview, "Offline CVE inventory review", 16)
+            detail_label(overview, f"{review['status'].replace('_', ' ').capitalize()} · "
+                         f"{review['evaluated']} evaluated, {review['unresolved']} unresolved. {review['reason']}")
+            if review["matches"]:
+                detail_label(overview, "Inventory matches require verification. Device exposure is unconfirmed.")
+            for match in review["matches"]:
+                detail_label(overview, f"{match['cve_id']} · {match['source']} · {match['vendor']} "
+                             f"{match['model']} · declared firmware {match['firmware_version']}")
+        elif coverage:
+            detail_label(overview, "CVE matching was not performed.")
 
     for number, record in enumerate(records, 1):
         record_frame = ctk.CTkFrame(sections, corner_radius=12)
@@ -641,16 +721,26 @@ def show_device_details(ip, records, assessment):
         detail_label(record_frame, "    ".join(f"{label}: {value_or_unavailable(record, key)}"
                      for key, label in (("mac", "MAC"), ("vendor", "Vendor"),
                                         ("model", "Model"), ("firmware_version", "Firmware"))))
+        if record.get("mac_vendor"):
+            detail_label(record_frame, f"MAC vendor hint: {record['mac_vendor']}")
         ports = observed_ports(record)
         if not ports:
             detail_label(record_frame, "No open port records.")
         for port in ports:
-            text = f"TCP {port.get('port', '?')} · {port.get('service', 'UNKNOWN')}"
+            # Original Phase-I samples predate the protocol field and use TCP.
+            protocol = str(port.get("protocol", "tcp")).upper()
+            text = f"{protocol} {port.get('port', '?')} · {port.get('service', 'UNKNOWN')}"
             if port.get("service_method"):
                 text += f" ({port['service_method']})"
             if value_or_unavailable(port, "banner") != "Unavailable":
                 text += f" — {port['banner']}"
             detail_label(record_frame, text)
+            hints = [f"{label}: {port[key]}" for key, label in (
+                ("product", "Service product"), ("service_version", "Service version"),
+                ("service_confidence", "Service confidence"), ("device_type_hint", "Device type hint"),
+                ("tunnel", "Tunnel")) if port.get(key) is not None]
+            if hints:
+                detail_label(record_frame, "    ".join(hints))
 
     if assessment and assessment["findings"]:
         findings = ctk.CTkFrame(sections, corner_radius=12)
@@ -683,8 +773,14 @@ def show_finding_details(ip, records, assessment, finding):
     detail_label(card, "Network service policy observation" if finding["scope"] == "network_service"
                  else finding["scope"].replace("_", " ").capitalize())
     detail_label(card, f"Rule: {finding['rule_id']}")
+    for rule in assessment.get("rule_results", []):
+        if rule["rule_id"] == finding["rule_id"]:
+            detail_label(card, rule["reason"])
     detail_label(card, f"Evidence: TCP {evidence['port']} · {evidence['service']}")
     detail_label(card, f"Service source: {value_or_unavailable(evidence, 'service_method')}")
+    if "service_confidence" in evidence:
+        detail_label(card, f"Service confidence: {evidence['service_confidence']} of 10")
+    detail_label(card, "This observation does not establish plaintext traffic, anonymous access or a vulnerability.")
     detail_label(card, f"Banner: {value_or_unavailable(evidence, 'banner')}")
     for cpe in evidence.get("cpe", []):
         detail_label(card, f"CPE: {cpe}")

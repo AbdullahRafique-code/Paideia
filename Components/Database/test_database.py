@@ -94,6 +94,13 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(load_run(second, self.db)["result"], failed)
         self.assertEqual(load_run(first, self.db)["result"], completed)
 
+    def test_failed_scan_cannot_contain_a_catalogue_review(self):
+        failed = dict(RESULT, exit_code=1, scan=dict(SCAN, status="failed", error="Synthetic", discovered_devices=[]),
+                      analysis={"analysis_status": "not_run", "error": "Synthetic", "catalogue": {"status": "ready"}})
+        run_id = self.save(failed)
+        with self.assertRaisesRegex(ValueError, "failed scan"):
+            load_run(run_id, self.db)
+
     def test_foreign_key_rejects_a_missing_scan(self):
         run_id = self.save()
         with closing(sqlite3.connect(self.db)) as connection, connection:
@@ -126,6 +133,56 @@ class DatabaseTests(unittest.TestCase):
 
 @unittest.skipUnless(ENGINE, "Set PAIDEIA_FSM_ENGINE for offline engine integration")
 class DatabaseIntegrationTests(unittest.TestCase):
+    def test_damaged_nested_records_are_rejected_before_display(self):
+        with TemporaryDirectory() as folder:
+            db = Path(folder) / "history.sqlite3"
+            result = analyze_sample(SYNTHETIC, ENGINE)
+            self.assertEqual(result["exit_code"], 0, result)
+            run_id = save_run(result, source="offline_sample", source_label="Synthetic", db_path=db)
+            # Change one path at a time. Each payload is still valid JSON.
+            cases = [
+                (("devices",), None),
+                (("devices", 0), "invalid"),
+                (("devices", 0, "ip"), "192.0.2.99"),
+                (("devices", 0, "ports_evaluated"), True),
+                (("devices", 0, "identity_evidence"), [{}]),
+                (("devices", 0, "coverage"), {}),
+                (("devices", 0, "rule_results", 0, "outcome"), None),
+                (("devices", 0, "findings"), {}),
+                (("devices", 0, "findings", 0), None),
+                (("devices", 0, "findings", 0, "title"), ""),
+                (("devices", 0, "findings", 0, "evidence"), []),
+                (("devices", 0, "findings", 0, "evidence", "port"), 1234),
+                (("devices", 0, "findings", 0, "evidence", "service"), "invented"),
+                (("devices", 0, "cve_assessment", "matches"), [{}]),
+                (("device_status_counts",), {"failed": 0}),
+                (("catalogue",), {"status": "ready"}),
+            ]
+            for path, value in cases:
+                with self.subTest(path=path):
+                    analysis = copy.deepcopy(result["analysis"])
+                    target = analysis
+                    for key in path[:-1]:
+                        target = target[key]
+                    target[path[-1]] = value
+                    with closing(sqlite3.connect(db)) as connection, connection:
+                        connection.execute("UPDATE analysis_runs SET analysis_json=? WHERE run_id=?",
+                                           (json.dumps(analysis), run_id))
+                    with self.assertRaises(ValueError):
+                        load_run(run_id, db)
+
+    def test_legacy_finding_without_new_analysis_sections_is_preserved(self):
+        with TemporaryDirectory() as folder:
+            db = Path(folder) / "history.sqlite3"
+            result = analyze_sample(SYNTHETIC, ENGINE)
+            analysis = result["analysis"]
+            del analysis["device_status_counts"]
+            for device in analysis["devices"]:
+                for key in ("coverage", "rule_results", "device_type", "identity_reason", "cve_assessment"):
+                    del device[key]
+            run_id = save_run(result, source="offline_sample", source_label="Legacy", db_path=db)
+            self.assertEqual(load_run(run_id, db)["result"], result)
+
     def test_real_offline_results_round_trip(self):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)

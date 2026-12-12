@@ -2,6 +2,7 @@
 #define DATATYPES_HPP
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -11,6 +12,10 @@ struct PortInfo {
     std::string banner;
     std::vector<std::string> cpe;
     std::string service_method; // Empty when Nmap did not report a method.
+    std::string product;         // Service product, not the device model.
+    std::string device_type_hint;
+    std::string tunnel;
+    std::optional<int> service_confidence;
 };
 
 struct Device {
@@ -30,6 +35,7 @@ struct ScanResult {
     std::string target_network;
     std::string status;
     std::string error; // Empty for a completed scan.
+    bool incomplete = false;
     std::vector<Device> discovered_devices;
 };
 

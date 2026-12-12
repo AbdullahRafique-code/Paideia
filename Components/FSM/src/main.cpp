@@ -3,11 +3,13 @@
 
 #include <exception>
 #include <iostream>
+#include <stdexcept>
 
 int main(int argc, char* argv[]) {
     const bool analyze = argc > 1 && std::string(argv[1]) == "--analyze";
-    if (argc != (analyze ? 3 : 2)) {
-        std::cerr << "Usage: fsm_engine [--analyze] <scan.json>\n";
+    const bool with_catalogue = analyze && argc == 5 && std::string(argv[3]) == "--catalogue-json";
+    if (!with_catalogue && argc != (analyze ? 3 : 2)) {
+        std::cerr << "Usage: fsm_engine <scan.json> or fsm_engine --analyze <scan.json> [--catalogue-json <references.json>]\n";
         return 2;
     }
 
@@ -17,7 +19,15 @@ int main(int argc, char* argv[]) {
         const ScanResult result = parse_scan_result(scan_json);
 
         if (analyze) {
-            const ScanAnalysis analysis = analyze_scan(result);
+            json catalogue = nullptr;
+            if (with_catalogue) {
+                catalogue = json::parse(read_file(argv[4]));
+                const auto status = catalogue.at("metadata").at("status").get<std::string>();
+                if ((status != "ready" && status != "unavailable") || !catalogue.at("records").is_array()) {
+                    throw std::runtime_error("Invalid catalogue reference data");
+                }
+            }
+            const ScanAnalysis analysis = analyze_scan(result, catalogue);
             std::cout << analysis_to_json(analysis).dump(2) << '\n';
             if (result.status == "failed") {
                 std::cerr << "Scan failed: " << result.error << '\n';

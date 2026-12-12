@@ -112,6 +112,104 @@ def list_runs(db_path=DEFAULT_DB_PATH):
         return [dict(row) for row in rows]
 
 
+def _has_text_fields(record, *fields):
+    return isinstance(record, dict) and all(_text(record.get(field)) for field in fields)
+
+
+def _has_counts(record, *fields):
+    return isinstance(record, dict) and all(type(record.get(k)) is int and record[k] >= 0 for k in fields)
+
+
+def _validate_saved_finding(finding, ports):
+    if not _has_text_fields(finding, "title", "rule_id", "scope", "type", "remediation_status"):
+        raise ValueError("A saved finding is incomplete.")
+    evidence = finding.get("evidence")
+    if (not _has_text_fields(evidence, "service") or type(evidence.get("port")) is not int
+            or not 0 <= evidence["port"] <= 65535
+            or not isinstance(evidence.get("cpe", []), list)
+            or not all(isinstance(item, str) for item in evidence.get("cpe", []))):
+        raise ValueError("A saved finding has missing or invalid evidence.")
+    # Compare with one original observation for this IP, including any optional hints.
+    if not any(all(key in port and port[key] == value for key, value in evidence.items()) for port in ports):
+        raise ValueError("A saved finding's evidence does not match this host's observations.")
+
+
+def _validate_saved_device(device, ports):
+    if (device.get("identity") not in ("unknown", "cctv_candidate", "conflicting")
+            or device.get("analysis_status") not in ("completed", "partial", "insufficient_evidence", "failed")
+            or not _has_counts(device, "ports_observed", "ports_evaluated")
+            or device["ports_evaluated"] > device["ports_observed"]
+            or not isinstance(device.get("findings"), list)):
+        raise ValueError("A saved device assessment is incomplete.")
+    if device["analysis_status"] == "failed" and (device["findings"] or not _text(device.get("error"))):
+        raise ValueError("A failed assessment has inconsistent saved results.")
+    for finding in device["findings"]:
+        _validate_saved_finding(finding, ports)
+
+    # Older snapshots omit these sections. Validate them only when present.
+    identity = device.get("identity_evidence", [])
+    if not isinstance(identity, list) or not all(
+            _has_text_fields(item, "field", "value") and type(item.get("port")) is int for item in identity):
+        raise ValueError("Invalid saved device identification evidence.")
+    if "coverage" in device or "rule_results" in device:
+        rules = device.get("rule_results")
+        coverage = device.get("coverage")
+        if (not _has_counts(coverage, "rules_applicable", "rules_evaluated", "rules_matched",
+                            "rules_insufficient_evidence")
+                or not isinstance(rules, list) or len(rules) != coverage["rules_applicable"]
+                or not all(_has_text_fields(rule, "rule_id", "outcome", "reason") for rule in rules)):
+            raise ValueError("Invalid saved policy results.")
+    if "cve_assessment" in device:
+        review = device["cve_assessment"]
+        if (not _has_text_fields(review, "status", "reason") or not _has_counts(review, "evaluated", "unresolved")
+                or not isinstance(review.get("matches"), list)
+                or not all(_has_text_fields(match, "cve_id", "source", "vendor", "model", "firmware_version")
+                           for match in review["matches"])):
+            raise ValueError("Invalid saved inventory review.")
+
+
+def _validate_saved_analysis(scan, analysis):
+    """Check the saved display contract without rerunning today's policies or catalogue."""
+    if not isinstance(scan, dict) or not isinstance(scan.get("discovered_devices"), list):
+        raise ValueError("The original scan is missing device records.")
+    if "scan_id" in analysis and analysis["scan_id"] != scan.get("scan_id"):
+        raise ValueError("The assessment belongs to a different scan.")
+    if "device_status_counts" in analysis and not _has_counts(
+            analysis["device_status_counts"], "completed", "partial", "insufficient_evidence", "failed"):
+        raise ValueError("Invalid saved assessment counts.")
+    if scan.get("status") == "failed":
+        if (analysis.get("analysis_status") != "not_run" or scan["discovered_devices"]
+                or analysis.get("devices", []) != [] or "catalogue" in analysis):
+            raise ValueError("A failed scan has unexpected assessment results.")
+        return
+    if (analysis.get("analysis_status") not in ("completed", "partial")
+            or not isinstance(analysis.get("devices"), list)):
+        raise ValueError("The saved assessment is missing device results.")
+    if "catalogue" in analysis:
+        catalogue = analysis["catalogue"]
+        if not _has_text_fields(catalogue, "status") or not _text(analysis.get("cve_status")):
+            raise ValueError("Invalid saved catalogue status.")
+        if catalogue["status"] == "ready":
+            if not _has_counts(catalogue, "run_id") or "latest_nvd_feed" not in catalogue:
+                raise ValueError("Incomplete saved catalogue information.")
+        elif catalogue["status"] != "unavailable" or not _text(catalogue.get("error")):
+            raise ValueError("Invalid saved catalogue error.")
+
+    # Several separate scan records may share one IP. Each IP has one assessment.
+    by_ip = {}
+    for record in scan["discovered_devices"]:
+        if (not _has_text_fields(record, "ip") or not isinstance(record.get("open_ports"), list)
+                or not all(isinstance(port, dict) for port in record["open_ports"])):
+            raise ValueError("Invalid saved host observations.")
+        by_ip.setdefault(record["ip"], []).extend(record["open_ports"])
+    for device in analysis["devices"]:
+        if not _has_text_fields(device, "ip") or device["ip"] not in by_ip:
+            raise ValueError("Unexpected or duplicate saved device assessment.")
+        _validate_saved_device(device, by_ip.pop(device["ip"]))
+    if by_ip:
+        raise ValueError("A saved device assessment is missing.")
+
+
 def load_run(run_id, db_path=DEFAULT_DB_PATH):
     """Restore a saved run and its original orchestrator result."""
     with _connect(db_path) as connection:
@@ -128,11 +226,18 @@ def load_run(run_id, db_path=DEFAULT_DB_PATH):
     saved = dict(row)
     scan_json = saved.pop("scan_json")
     analysis_json = saved.pop("analysis_json")
-    scan = json.loads(scan_json) if scan_json is not None else None
-    analysis = json.loads(analysis_json) if analysis_json is not None else None
+    try:
+        scan = json.loads(scan_json) if scan_json is not None else None
+        analysis = json.loads(analysis_json) if analysis_json is not None else None
+    except (ValueError, TypeError, RecursionError) as error:
+        raise ValueError(f"Saved run {run_id} contains unreadable JSON.") from error
     if ((scan_json is not None and not isinstance(scan, dict))
             or (analysis_json is not None and not isinstance(analysis, dict))):
         raise ValueError(f"Saved run {run_id} has invalid result data.")
+    if analysis is not None:
+        _validate_saved_analysis(scan, analysis)
+    elif saved["analysis_status"] is not None:
+        raise ValueError(f"Saved run {run_id} is missing its analysis.")
     saved["result"] = {
         "scan": scan, "analysis": analysis, "exit_code": saved["exit_code"],
         "error": saved.pop("error"), "diagnostics": saved.pop("diagnostics"),

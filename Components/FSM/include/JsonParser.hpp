@@ -53,6 +53,21 @@ inline PortInfo parse_port(const json& j) {
     info.port = number.get<std::uint16_t>();
     info.service = read_string(j, "service");
     info.banner = read_string(j, "banner");
+    info.product = read_optional_string(j, "product");
+    info.device_type_hint = read_optional_string(j, "device_type_hint");
+    info.tunnel = read_optional_string(j, "tunnel");
+    if (j.contains("service_confidence") && !j.at("service_confidence").is_null()) {
+        const auto& confidence = j.at("service_confidence");
+        if (!confidence.is_number_integer() || confidence < 0 || confidence > 10) {
+            throw std::invalid_argument("service_confidence must be an integer from 0 to 10");
+        }
+        info.service_confidence = confidence.get<int>();
+    }
+    // Legacy fixtures and the Phase-I scanner both cover TCP only.
+    const auto protocol = read_optional_string(j, "protocol");
+    if (!protocol.empty() && protocol != "tcp" && protocol != "TCP") {
+        throw std::invalid_argument("only TCP port observations are supported");
+    }
 
     const auto& cpe = j.at("cpe");
     if (!cpe.is_array()) {
@@ -108,6 +123,8 @@ inline ScanResult parse_scan_result(const json& j) {
     result.timestamp = read_string(j, "timestamp");
     result.target_network = read_string(j, "target_network");
     result.status = read_string(j, "status");
+    const auto observation_status = read_optional_string(j, "observation_status");
+    result.incomplete = observation_status == "incomplete";
 
     const auto& error = j.at("error");
     const auto& devices = j.at("discovered_devices");
@@ -116,10 +133,16 @@ inline ScanResult parse_scan_result(const json& j) {
     }
 
     if (result.status == "completed") {
+        if (!observation_status.empty() && observation_status != "reported" && !result.incomplete) {
+            throw std::invalid_argument("completed scan observations must be reported or incomplete");
+        }
         if (!error.is_null()) {
             throw std::invalid_argument("error must be null for a completed scan");
         }
     } else if (result.status == "failed") {
+        if (!observation_status.empty() && observation_status != "unavailable") {
+            throw std::invalid_argument("failed scan observations must be unavailable");
+        }
         result.error = read_string(j, "error");
         if (result.error.empty() || !devices.empty()) {
             throw std::invalid_argument("a failed scan needs an error message and an empty discovered_devices array");

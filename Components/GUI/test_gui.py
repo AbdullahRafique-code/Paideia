@@ -1,9 +1,11 @@
 """Offline Stage 5 widget tests. Run with a Tk-enabled Python and the compiled FSM."""
 
 import copy
+from contextlib import closing
 import json
 import os
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
 from threading import Event, get_ident
 import time
@@ -12,6 +14,7 @@ from unittest.mock import patch
 
 import customtkinter as ctk
 
+from Components.Scanner.s_scanner import run_network_scan
 from . import main as gui
 
 
@@ -54,6 +57,7 @@ class GuiTests(unittest.TestCase):
         gui.mode.set(gui.OFFLINE)
         gui.target.set("")
         gui.engine_path.set(ENGINE)
+        gui.catalogue_path.set("")
         gui.sample_path.set(str(gui.DEFAULT_SAMPLE))
         gui.show_scan()
 
@@ -101,10 +105,14 @@ class GuiTests(unittest.TestCase):
         self.assertIn("CCTV CANDIDATES", self.labels())
         self.assertIn("Offline sample (sample_scan_result.json)", self.labels())
         gui.show_devices()
+        self.assertIn("2 with insufficient evidence", self.labels())
         self.assertEqual(len(self.buttons("View Details")), 2)
         self.buttons("View Details")[0].invoke()
         self.assertIn("Device Details · 192.168.1.50", self.labels())
         self.assertIn("Insufficient evidence", self.labels())
+        self.assertIn("CCTV candidate · IP camera", self.labels())
+        self.assertIn("Policy rules evaluated: 0 of 4", self.labels())
+        self.assertIn("CVE matching was not performed", self.labels())
         self.assertIn("Coverage: 0 of 2 observed ports", self.labels())
         self.assertIn("TCP 554 · RTSP", self.labels())
         self.assertNotIn("No matching policy observations", self.labels())
@@ -113,12 +121,41 @@ class GuiTests(unittest.TestCase):
         self.assertIn("Device Details · 192.168.1.51", self.labels())
         self.assertIn("Unknown device", self.labels())
 
+    def test_read_only_catalogue_and_saved_inventory_review(self):
+        from Components.Database.test_catalogue import create_test_catalogue, synthetic_inventory
+
+        catalogue = Path(self.temp.name) / "synthetic.db"
+        create_test_catalogue(catalogue)
+        gui.catalogue_path.set(str(catalogue))
+        self.run_sample(self.save_fixture(**synthetic_inventory()))
+        gui.show_devices()
+        self.assertIn("Offline catalogue", self.labels())
+        self.buttons("View Details")[0].invoke()
+        self.assertIn("CVE-2099-0001", self.labels())
+        self.assertIn("Device exposure is unconfirmed", self.labels())
+        self.assertIn("POL-TELNET-01", self.labels())
+        gui.catalogue_path.set(str(catalogue.with_name("absent.db")))
+        gui.show_saved_runs()
+        self.wait_for_scan()
+        self.buttons("Open Run")[0].invoke()
+        self.wait_for_scan()
+        self.buttons("View Details")[0].invoke()
+        self.assertIn("CVE-2099-0001", self.labels())
+        self.run_sample(SYNTHETIC)
+        self.assertIn("Catalogue unavailable", self.labels())
+        gui.show_devices()
+        self.buttons("View Details")[0].invoke()
+        self.assertNotIn("CVE-2099-0001", self.labels())
+        self.assertIn("POL-TELNET-01", self.labels())
+
     def test_synthetic_finding_details(self):
         self.run_sample(SYNTHETIC)
         gui.show_devices()
         self.buttons("View Details")[0].invoke()
         self.assertIn("Partial assessment", self.labels())
         self.assertIn("Coverage: 1 of 2 observed ports", self.labels())
+        self.assertIn("Policy rules evaluated: 1 of 2 · 1 matched · 1 with insufficient evidence", self.labels())
+        self.assertIn("POL-TELNET-01 · matched", self.labels())
         self.buttons("Telnet service observed · TCP 23")[0].invoke()
         self.assertIn("Rule: POL-TELNET-01", self.labels())
         self.assertIn("Network service policy observation", self.labels())
@@ -127,17 +164,101 @@ class GuiTests(unittest.TestCase):
         for text in ("Explain with AI", "Fix Finding"):
             self.assertEqual(self.buttons(text)[0].cget("state"), "disabled")
 
+    def test_unknown_only_notice_preserves_findings_and_survives_reopening(self):
+        self.run_sample(SYNTHETIC)
+        notice = "No CCTV candidates were identified from the available evidence."
+        self.assertIn(notice, gui.scan_status_label.cget("text"))
+        gui.show_dashboard()
+        self.assertIn(notice, self.labels())
+        self.run_sample(gui.DEFAULT_SAMPLE)
+        self.assertNotIn(notice, gui.operation_status)
+        gui.show_saved_runs()
+        self.wait_for_scan()
+        self.buttons("Open Run")[1].invoke()
+        self.wait_for_scan()
+        self.assertIn(notice, self.labels())
+        self.buttons("View Details")[0].invoke()
+        self.assertIn("Unknown device", self.labels())
+        self.buttons("Telnet service observed · TCP 23")[0].invoke()
+        self.assertIn("Rule: POL-TELNET-01", self.labels())
+
+    def test_no_candidate_message_keeps_warning_and_assessment_errors(self):
+        scan = json.loads(SYNTHETIC.read_text(encoding="utf-8"))
+        host = scan["discovered_devices"][0]
+        self.run_sample(self.save_fixture(discovered_devices=[host], observation_status="incomplete",
+                                          warnings=["Synthetic incomplete result"]))
+        self.assertIn("Incomplete observations", gui.operation_status)
+        self.assertIn("No CCTV candidates", gui.operation_status)
+        conflict = [dict(host, model="A"), dict(host, model="B")]
+        self.run_sample(self.save_fixture(discovered_devices=conflict))
+        self.assertIn("device errors", gui.operation_status)
+        self.assertNotIn("No CCTV candidates", gui.operation_status)
+        self.run_sample(self.save_fixture(discovered_devices=conflict + [dict(host, ip="192.0.2.2")]))
+        self.assertIn("device errors", gui.operation_status)
+        self.assertIn("No CCTV candidates", gui.operation_status)
+
     def test_empty_and_failed_scans_replace_previous_results(self):
         self.run_sample(SYNTHETIC)
         self.run_sample(self.save_fixture(discovered_devices=[]))
         gui.show_devices()
-        self.assertIn("No hosts were discovered", self.labels())
+        self.assertIn("No host records were reported within the scan scope", self.labels())
+        self.assertNotIn("No CCTV candidates", self.labels())
         self.assertEqual(self.buttons("View Details"), [])
         self.run_sample(SYNTHETIC)
         self.run_sample(self.save_fixture(status="failed", error="Synthetic failure", discovered_devices=[]))
         gui.show_devices()
         self.assertIn("Scan failed. Synthetic failure", self.labels())
+        self.assertNotIn("No CCTV candidates", self.labels())
         self.assertEqual(self.buttons("View Details"), [])
+
+    def test_incomplete_empty_scan_shows_warning_without_claiming_no_hosts(self):
+        self.run_sample(self.save_fixture(discovered_devices=[], observation_status="incomplete",
+                                          warnings=["Host count mismatch"]))
+        gui.show_devices()
+        self.assertIn("Incomplete observations", self.labels())
+        self.assertIn("Host count mismatch", self.labels())
+        self.assertNotIn("No CCTV candidates", self.labels())
+        self.assertNotIn("No hosts were discovered", self.labels())
+        self.assertEqual(self.buttons("View Details"), [])
+
+    def test_scanner_evidence_and_empty_ports_survive_analysis_and_history(self):
+        xml = b"""<nmaprun>
+            <host><status state="up"/><address addrtype="ipv4" addr="192.168.1.50"/></host>
+            <host><status state="up"/><address addrtype="ipv4" addr="192.168.1.51"/>
+              <address addrtype="mac" addr="02:00:00:00:00:01" vendor="Example NIC"/>
+              <ports><port protocol="tcp" portid="443"><state state="open"/>
+                <service name="http" method="probed" conf="9" product="Example software"
+                         version="1.2" devicetype="example" tunnel="ssl"/>
+              </port></ports>
+            </host>
+            <runstats><finished exit="success"/><hosts up="2"/></runstats>
+        </nmaprun>"""
+        process = subprocess.CompletedProcess([], 0, xml, b"Example scanner warning")
+        with patch.dict(os.environ, {"PAIDEIA_AUTHORIZED_LAN": "192.168.1.0/24"}), \
+                patch.object(subprocess, "run", return_value=process) as nmap, patch("sys.stderr"):
+            scan_json = run_network_scan("192.168.1.0/24")
+            nmap.assert_called_once()
+        path = Path(self.temp.name) / "mocked-scanner.json"
+        path.write_text(scan_json, encoding="utf-8")
+        self.run_sample(path)
+        self.assertEqual(gui.last_result["exit_code"], 0)
+        gui.show_saved_runs()
+        self.wait_for_scan()
+        self.buttons("Open Run")[0].invoke()
+        self.wait_for_scan()
+        self.assertEqual(gui.last_result["scan"], json.loads(scan_json))
+        self.assertIn("Example scanner warning", self.labels())
+        self.assertIn("Incomplete observations", self.labels())
+        self.assertEqual(len(self.buttons("View Details")), 2)
+        self.buttons("View Details")[0].invoke()
+        self.assertIn("Insufficient evidence", self.labels())
+        self.assertIn("No open port records", self.labels())
+        gui.show_devices()
+        self.buttons("View Details")[1].invoke()
+        for label in ("MAC vendor hint: Example NIC", "Firmware: Unavailable", "Vendor: Unavailable",
+                      "Service product: Example software", "Service version: 1.2", "Service confidence: 9",
+                      "Device type hint: example", "Tunnel: ssl"):
+            self.assertIn(label, self.labels())
 
     def test_missing_engine_and_previously_loaded_results(self):
         self.run_sample(SYNTHETIC)
@@ -146,6 +267,7 @@ class GuiTests(unittest.TestCase):
         self.assertIn("Analysis engine not found", self.labels())
         gui.show_devices()
         self.assertIn("Assessment unavailable", self.labels())
+        self.assertNotIn("No CCTV candidates", gui.operation_status)
         self.assertIn("192.168.1.50", self.labels())
         self.assertNotIn("Partial assessment", self.labels())
 
@@ -161,9 +283,75 @@ class GuiTests(unittest.TestCase):
         self.assertIn("2 separate scan records for this IP", self.labels())
         self.buttons("View Details")[0].invoke()
         labels = self.labels()
-        for text in ("Analysis failed", "Conflicting MAC addresses", "Scan record 1",
+        for text in ("Analysis failed", "Conflicting MAC addresses, vendors", "Scan record 1",
                      "Scan record 2", "Fixture Vendor A", "Fixture Vendor B", "Model A", "Firmware: 1.0"):
             self.assertIn(text, labels)
+
+    def test_synthetic_role_evidence_and_rule_coverage_survive_reopen(self):
+        records = json.loads(SYNTHETIC.read_text(encoding="utf-8"))["discovered_devices"]
+        records[0]["open_ports"][1]["device_type_hint"] = "Network video recorder"
+        self.run_sample(self.save_fixture(discovered_devices=records))
+        gui.show_saved_runs()
+        self.wait_for_scan()
+        self.buttons("Open Run")[0].invoke()
+        self.wait_for_scan()
+        self.assertIn("1 partial", self.labels())
+        self.buttons("View Details")[0].invoke()
+        self.assertIn("CCTV candidate · NVR", self.labels())
+        self.assertIn("Device type hint: Network video recorder", self.labels())
+        self.assertIn("Policy rules evaluated: 1 of 4 · 1 matched · 3 with insufficient evidence", self.labels())
+
+    def test_saved_multi_policy_review_shows_selected_service_and_confidence(self):
+        record = json.loads(SYNTHETIC.read_text(encoding="utf-8"))["discovered_devices"][0]
+        probe = dict(record["open_ports"][1], device_type_hint="NVR", service_confidence=9, banner="Synthetic")
+        record["open_ports"] = [dict(probe, port=9001, service="FTP"), dict(probe, port=9002, service="RTSP"),
+                                dict(probe, port=9003, service="HTTP", tunnel="ssl")]
+        self.run_sample(self.save_fixture(discovered_devices=[record]))
+        gui.show_saved_runs()
+        self.wait_for_scan()
+        self.buttons("Open Run")[0].invoke()
+        self.wait_for_scan()
+        self.buttons("View Details")[0].invoke()
+        self.assertIn("Policy rules evaluated: 4 of 4 · 2 matched", self.labels())
+        self.assertIn("POL-HTTP-01 · not matched", self.labels())
+        self.assertEqual(len(self.buttons("FTP service observed · TCP 9001")), 1)
+        self.buttons("RTSP transport review · TCP 9002")[0].invoke()
+        self.assertIn("Rule: POL-RTSP-01", self.labels())
+        self.assertIn("Evidence: TCP 9002 · RTSP", self.labels())
+        self.assertIn("Service confidence: 9 of 10", self.labels())
+        self.assertIn("Verify stream transport settings", self.labels())
+        self.assertIn("Transport protection is unverified", self.labels())
+        self.assertNotIn("Rule: POL-FTP-01", self.labels())
+
+    def test_single_ip_with_conflicting_models_shows_both_without_findings(self):
+        record = json.loads(SYNTHETIC.read_text(encoding="utf-8"))["discovered_devices"][0]
+        records = [dict(record, model="Model A"), dict(record, model="Model B")]
+        self.run_sample(self.save_fixture(discovered_devices=records))
+        gui.show_devices()
+        self.assertIn("1 failed", self.labels())
+        self.buttons("View Details")[0].invoke()
+        for text in ("Conflicting identity evidence", "Conflicting models", "Model A", "Model B",
+                     "Policy evaluation unavailable"):
+            self.assertIn(text, self.labels())
+        self.assertEqual(self.buttons("Telnet service observed · TCP 23"), [])
+
+    def test_legacy_saved_device_does_not_gain_invented_coverage(self):
+        self.run_sample(gui.DEFAULT_SAMPLE)
+        analysis = gui.last_result["analysis"]
+        del analysis["device_status_counts"]
+        for device in analysis["devices"]:
+            for key in ("coverage", "rule_results", "identity_reason", "device_type"):
+                del device[key]
+        gui.save_run(gui.last_result, source="offline_sample", source_label="Legacy sample",
+                     db_path=gui.database_path)
+        gui.show_saved_runs()
+        self.wait_for_scan()
+        self.buttons("Open Run")[0].invoke()
+        self.wait_for_scan()
+        self.buttons("View Details")[0].invoke()
+        self.assertIn("CCTV candidate", self.labels())
+        self.assertIn("Insufficient evidence", self.labels())
+        self.assertNotIn("Policy rules evaluated", self.labels())
 
     def test_completed_policy_assessment_without_observations(self):
         scan = json.loads(SYNTHETIC.read_text(encoding="utf-8"))
@@ -220,6 +408,19 @@ class GuiTests(unittest.TestCase):
         self.assertIn("Confirm authorization to scan 192.0.2.10", self.labels())
         self.scanner.assert_not_called()
 
+    def test_authorization_cannot_override_missing_or_exceeded_boundary(self):
+        gui.mode.set(gui.LIVE)
+        gui.target.set("192.168.2.1")
+        for boundary, reason in (("", "PAIDEIA_AUTHORIZED_LAN"), ("192.168.1.0/24", "within the approved LAN")):
+            with patch.dict(os.environ, {"PAIDEIA_AUTHORIZED_LAN": boundary}):
+                gui.show_scan()
+                gui.authorized.set(True)
+                gui.start_scan()
+                self.assertFalse(gui.authorized.get())
+                self.assertIn(reason, gui.scan_status_label.cget("text"))
+                self.assertIsNone(gui.scan_thread)
+                self.scanner.assert_not_called()
+
     def test_planned_actions_are_disabled(self):
         for show, title, actions in (
             (gui.show_ai_explainer, "AI Explainer", ["Explain with AI"]),
@@ -269,7 +470,7 @@ class GuiTests(unittest.TestCase):
         self.wait_for_scan()
         self.assertIn("Saved run 2", self.labels())
         self.assertIn("2026-12-11 00:00:00 UTC", self.labels())
-        self.assertIn("Completed assessment", self.labels())
+        self.assertIn("Analysis finished · see individual device assessments", self.labels())
         self.buttons("View Details")[0].invoke()
         self.assertIn("Partial assessment", self.labels())
         self.buttons("Telnet service observed · TCP 23")[0].invoke()
@@ -291,6 +492,40 @@ class GuiTests(unittest.TestCase):
         self.wait_for_scan()
         self.assertEqual(len(self.buttons("Open Run")), 1)
         self.assertIn("Offline sample (sample_scan_result.json)", self.labels())
+
+    def test_damaged_saved_finding_preserves_selection_and_other_runs(self):
+        self.run_sample(gui.DEFAULT_SAMPLE)
+        self.run_sample(SYNTHETIC)
+        # Reopen the good run first so its historical source and timestamp are visible.
+        gui.show_saved_runs()
+        self.wait_for_scan()
+        self.buttons("Open Run")[1].invoke()
+        self.wait_for_scan()
+        previous = gui.last_result
+        selection = (gui.result_source, gui.saved_run_summary, gui.operation_status)
+        with closing(gui.sqlite3.connect(gui.database_path)) as db, db:
+            analysis = json.loads(db.execute("SELECT analysis_json FROM analysis_runs WHERE run_id=2").fetchone()[0])
+            del analysis["devices"][0]["findings"][0]["evidence"]
+            damaged = json.dumps(analysis)
+            db.execute("UPDATE analysis_runs SET analysis_json=? WHERE run_id=2", (damaged,))
+
+        gui.show_saved_runs()
+        self.wait_for_scan()
+        self.buttons("Open Run")[0].invoke()
+        self.wait_for_scan()
+        self.assertIn("Could not open saved run", self.labels())
+        self.assertIn("evidence", self.labels())
+        self.assertIs(gui.last_result, previous)
+        self.assertEqual((gui.result_source, gui.saved_run_summary, gui.operation_status), selection)
+        self.assertEqual(len(self.buttons("Open Run")), 2)
+        self.buttons("Open Run")[1].invoke()
+        self.wait_for_scan()
+        self.buttons("View Details")[0].invoke()
+        self.assertIn("CCTV candidate", self.labels())
+        with closing(gui.sqlite3.connect(gui.database_path)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM analysis_runs").fetchone()[0], 2)
+            self.assertEqual(db.execute("SELECT analysis_json FROM analysis_runs WHERE run_id=2").fetchone()[0],
+                             damaged)
 
     def test_database_read_error_leaves_current_result_available(self):
         self.run_sample(SYNTHETIC)
